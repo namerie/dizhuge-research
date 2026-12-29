@@ -1,0 +1,27 @@
+# 只跟踪本项目需要的文件和目录。
+/*
+!/.gitignore
+!/.gitattributes
+!/AGENTS.md
+!/README.md
+!/PROGRESS.md
+!/raw/
+!/scripts/
+!/daily/
+!/cycles/
+!/topics/
+!/questions/
+!/validation/
+!/findings/
+
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.key
+*.pem
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
