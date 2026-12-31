@@ -1,7 +1,9 @@
 """乙丙草案的离线回查和构造测试。不会选题、写文件或打开留验材料。"""
 
 from collections import Counter
+from dataclasses import dataclass
 from fractions import Fraction
+from itertools import product
 import unittest
 from unittest.mock import patch
 
@@ -39,11 +41,12 @@ def visible(start, fields):
     )
 
 
-def steps(grid):
-    """固定 11 格。每格为若干来源给的闭区间，单位千分之一个百分点。"""
+def jump_bounds(grid):
+    """每跳方向的保守界。千分之一个百分点为单位。互斥来源使整只对象待核。"""
     require(len(grid) == 11, "须显式保留 0 至 10 格")
     levels = []
     for reports in grid:
+        require(isinstance(reports, (list, tuple)), "缺格请用空列表")
         if not reports:
             levels.append(None)
             continue
@@ -54,20 +57,27 @@ def steps(grid):
         if left > right:
             return CONFLICT
         levels.append((left, right))
-    if None in levels:
-        return MISSING
 
     def direction(x):
         return int(x >= 1000) - int(x <= -1000)
 
     changes = {}
     for i, (before, after) in enumerate(zip(levels, levels[1:]), 1):
-        low = direction(after[0] - before[1])
-        high = direction(after[1] - before[0])
-        if low != high:
-            return MISSING
-        changes[i] = low
+        if before is None or after is None:
+            changes[i] = (-1, 1)  # 未观测，不把缺格当成平
+        else:
+            changes[i] = direction(after[0] - before[1]), direction(after[1] - before[0])
     return changes
+
+
+def steps(grid):
+    """F 仍要求十跳都唯一可判。"""
+    bounds = jump_bounds(grid)
+    if bounds == CONFLICT:
+        return CONFLICT
+    if any(lo != hi for lo, hi in bounds.values()):
+        return MISSING
+    return {i: lo for i, (lo, _) in bounds.items()}
 
 
 def first_up(changes):
@@ -94,21 +104,76 @@ def sequence(a, b):
     return response, order
 
 
+@dataclass(frozen=True)
+class CommonAudit:
+    """只用于 H，不进入 T、F 或双基准的计分。"""
+    timing: str
+    span: str
+    incomplete: tuple = ()
+    conflicts: tuple = ()
+
+    def summary(self):
+        # 保留旧入口的单个标签。并存的两条反证须读 timing、span。
+        if self.span == "撤回窄窗":
+            return self.span
+        if self.timing == "已有先动":
+            return self.timing
+        if self.conflicts:
+            return CONFLICT
+        if self.span == "同格或相邻" and self.timing == "严格在先":
+            return "相容"
+        return "先后不明" if self.timing == "先后不明" else MISSING
+
+
+def audit_common(c_seconds, a, b, d, *, locked):
+    """H 中预定事件 C 的首次可见秒数或闭区间，均相对开场。None 表示时刻未知。"""
+    if locked is not True or d is None:
+        return CommonAudit("未预指", "未预指")
+    if type(c_seconds) is int:
+        c_seconds = (c_seconds, c_seconds)
+    if c_seconds is not None:
+        require(isinstance(c_seconds, tuple) and len(c_seconds) == 2
+                and all(type(x) is int for x in c_seconds)
+                and c_seconds[0] <= c_seconds[1], "首发时刻须是整秒或有序秒区间")
+
+    incomplete, conflicts = [], []
+    earliest, deadlines = {}, {}
+    for name, grid in zip("ABD", (a, b, d)):
+        bounds = jump_bounds(grid)
+        if bounds == CONFLICT:
+            conflicts.append(name)
+            continue
+        if any(lo != hi for lo, hi in bounds.values()):
+            incomplete.append(name)
+        # 最早未排除上跳的位置。11 代表全窗不可能上跳。
+        earliest[name] = next((i for i, (_, hi) in bounds.items() if hi == 1), 11)
+        # 第一次确定看到上跳时，即便此前缺格，首跳至迟已经发生。
+        for i, (lo, _) in bounds.items():
+            if lo == 1:
+                deadlines[name] = i
+                break
+
+    complete = not incomplete and not conflicts
+    span = timing = MISSING
+    if 11 in earliest.values() or (
+        deadlines and max(earliest.values()) > min(deadlines.values()) + 1
+    ):
+        span = "撤回窄窗"
+    elif complete:
+        span = "同格或相邻"
+
+    if c_seconds is not None and deadlines:
+        first_end = min(deadlines.values()) * 60
+        if c_seconds[0] > first_end:
+            timing = "已有先动"
+        elif complete and len(deadlines) == 3:
+            timing = "严格在先" if c_seconds[1] <= first_end - 60 else "先后不明"
+    return CommonAudit(timing, span, tuple(incomplete), tuple(conflicts))
+
+
 def common(c_seconds, a, b, d):
-    """C 相对开场的秒数。只评三者同格或相邻格的共同响应假设。"""
-    if c_seconds is None or d is None:
-        return MISSING
-    changes = [steps(series) for series in (a, b, d)]
-    for reason in (CONFLICT, MISSING):
-        if reason in changes:
-            return reason
-    starts = list(map(first_up, changes))
-    if None in starts or max(starts) - min(starts) > 1:
-        return "撤回窄窗"
-    end = min(starts) * 60
-    if c_seconds > end:
-        return "已有先动"
-    return "相容" if c_seconds <= end - 60 else "先后不明"
+    """兼容原构造测试。调用者已锁定 C、D，完整结果见 audit_common。"""
+    return audit_common(c_seconds, a, b, d, locked=True).summary()
 
 
 def freeze(track, predictions):
@@ -253,6 +318,94 @@ class Checks(unittest.TestCase):
             self.assertEqual(common(c, a, b, d), expected)
         self.assertEqual(common(0, a, b, None), MISSING)
         self.assertEqual(common(0, a, b, grid(0, 0, 0, 1000)), "撤回窄窗")
+
+    def test_two_independent_refutations(self):
+        a, b, d = grid(0, 1000), grid(0, 0, 0, 1000), grid()
+        d[10] = []
+        both = audit_common(121, a, b, d, locked=True)
+        self.assertEqual(both, CommonAudit("已有先动", "撤回窄窗", ("D",)))
+        self.assertEqual(sequence(a, b)[1], "A先")  # D 并非 F 题干的两只之一
+        a[10] = []
+        self.assertEqual(sequence(a, b), (MISSING, MISSING))
+        self.assertEqual(audit_common(None, a, b, d, locked=True),
+                         CommonAudit(MISSING, "撤回窄窗", ("A", "D")))
+        # 解释已经被推翻，F 缺格却仍不能给预测或基准计分。
+        result = score("丙F", freeze("丙F", [("x", "A先")]), {"x": sequence(a, b)[1]})
+        self.assertEqual((result["N"], result["losses"]), (0, []))
+
+    def test_partial_bounds(self):
+        a, b, d = grid(0, 1000), grid(0, 0, 0, 1000), [[] for _ in range(11)]
+        a[0] = []  # 无法确认第 2 跳是首次，但最迟此时已经上跳
+        self.assertEqual(audit_common(121, a, b, d, locked=True).timing, "已有先动")
+        self.assertEqual(audit_common(120, a, b, d, locked=True).timing, MISSING)
+        a[2] = [(999, 1001)]  # 第 2 跳不再能确定
+        self.assertEqual(audit_common(121, a, b, d, locked=True).summary(), MISSING)
+        a[2] = [(1000, 1001)]
+        b[3] = []  # B 可能第 3 跳已上，不能再排除相邻
+        self.assertEqual(audit_common(121, a, b, d, locked=True).span, MISSING)
+        self.assertEqual(audit_common(None, a, grid(), d, locked=True).span, "撤回窄窗")
+
+    def test_locks_and_seconds(self):
+        a, b, d = grid(0, 1000), grid(0, 0, 1000), grid(0, 1000)
+        self.assertEqual(audit_common(121, a, b, d, locked=False).timing, "未预指")
+        self.assertEqual(audit_common(121, a, b, None, locked=True).span, "未预指")
+        for t, label in [((-5, 60), "相容"), ((60, 61), "先后不明"),
+                         ((120, 121), "先后不明"), ((121, 179), "已有先动")]:
+            self.assertEqual(common(t, a, b, d), label)
+        for t in (True, 60.5, (61, 60), (None, 20), (60,)):
+            with self.assertRaises(ValueError):
+                common(t, a, b, d)
+        d[10] = []
+        self.assertEqual(common(60, a, b, d), MISSING)  # 不放宽正向相容
+
+    def test_conflict_isolation(self):
+        a, b, d = grid(0, 1000), grid(0, 0, 0, 1000), grid()
+        d[1] = [(0, 1), (2, 3)]
+        self.assertEqual(audit_common(121, a, b, d, locked=True),
+                         CommonAudit("已有先动", "撤回窄窗", (), ("D",)))
+        a[9] = [(0, 1), (2, 3)]
+        result = audit_common(121, a, b, d, locked=True)
+        self.assertEqual(result, CommonAudit(MISSING, MISSING, (), ("A", "D")))
+        self.assertEqual(result.summary(), CONFLICT)
+        self.assertEqual(sequence(a, b), (CONFLICT, CONFLICT))
+
+    def test_all_first_jump_positions(self):
+        # 11 种首跳位置（含不跳）的三重组合。每次仅遮一只的一格。
+        paths = {i: grid(*([0] * (i - 1)), 1000) for i in range(1, 11)}
+        paths[None] = grid()
+
+        def bucket(test):
+            return test.timing == "已有先动", test.span == "撤回窄窗"
+
+        full, hidden, compatible = Counter(), Counter(), 0
+        for indices in product(paths, repeat=3):
+            original = [paths[i] for i in indices]
+            known = [x for x in indices if x is not None]
+            separated = len(known) < 3 or max(known)-min(known) > 1
+            prior = any(x*60 < 121 for x in known)
+            whole = audit_common(121, *original, locked=True)
+            full[bucket(whole)] += 1
+            compatible += whole.summary() == '相容'
+            self.assertEqual(whole.span == "撤回窄窗", separated)
+            self.assertEqual(whole.timing == "已有先动", prior)
+            for who, i in product(range(3), range(11)):
+                masked = original.copy()
+                masked[who] = original[who].copy()
+                masked[who][i] = []
+                partial = audit_common(121, *masked, locked=True)
+                if (who, i) == (2, 10):
+                    hidden[bucket(partial)] += 1
+                self.assertNotEqual(partial.summary(), "相容")
+                if partial.span == "撤回窄窗":
+                    self.assertTrue(separated)
+                if partial.timing == "已有先动":
+                    self.assertTrue(prior)
+
+        self.assertEqual(compatible, 43)
+        self.assertEqual(full, {(True, True): 588, (True, False): 14,
+                                (False, True): 679, (False, False): 50})
+        self.assertEqual(hidden, {(True, True): 588, (True, False): 14,
+                                  (False, True): 675, (False, False): 54})
 
     def test_baselines(self):
         for track, labels in LABELS.items():
