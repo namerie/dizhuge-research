@@ -28,7 +28,7 @@ def main():
         return message["role"], message["text"].splitlines()
 
     notes = [ROOT / "PROGRESS.md"]
-    for folder in ("questions", "cycles", "topics", "validation/practice"):
+    for folder in ("questions", "cycles", "topics", "validation", "validation/practice"):
         notes.extend(sorted((ROOT / folder).glob("*.md")))
     roles = Counter()
     links = 0
